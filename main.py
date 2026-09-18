@@ -125,8 +125,6 @@ async def get_channel_safe(guild: Optional[discord.Guild], channel_id: int):
         channel = guild.get_channel(channel_id)
         if channel is not None:
             return channel
-    # Если канал не закэширован, пробуем стянуть через API
-    # Примечание: bot должен быть доступен глобально
     try:
         return await bot.fetch_channel(channel_id)
     except Exception:
@@ -149,7 +147,6 @@ def check_paw_admin(user: discord.User | discord.Member) -> bool:
     return bool(user_roles & PAW_ADMIN_ROLES) or user.guild_permissions.administrator
 
 def add_chunked_embed_field(embed: discord.Embed, base_name: str, items: list):
-    """Безопасно добавляет длинные списки в эмбед (учитывая лимиты Discord)."""
     base_name = truncate_text(base_name, 256)
 
     if not items:
@@ -1181,7 +1178,7 @@ class HRMarketDetailsModal(discord.ui.Modal, title="Форма: Маркетпл
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            hours = float(self.duration.value)
+            hours = float(self.duration.value.replace(',', '.'))
         except ValueError:
             return await interaction.response.send_message("❌ Срок должен быть числом!", ephemeral=True)
         await process_hr_report(interaction, "Маркетплейс", self.cost.value, hours, self.source_message)
@@ -1273,7 +1270,6 @@ async def process_hr_report(interaction: discord.Interaction, report_type: str, 
                                     custom_id=f"rep_rej:{user_id}:{user_msg.id}:{HR_REPORT_CHANNEL_ID}"))
 
     try:
-        # Для модерации прикрепляем файл еще раз (Discord API требует новые BytesIO для каждого сообщения)
         await mod_ch.send(embed=embed, file=discord.File(fp=io.BytesIO(file_bytes), filename=filename), view=view)
     except discord.HTTPException:
         return await interaction.followup.send("❌ Не удалось отправить на модерацию.", ephemeral=True)
@@ -1329,7 +1325,12 @@ class FarmAchievementClaimModal(discord.ui.Modal, title="Заявка на вы�
         embed.set_footer(text=FOOTER_TEXT)
 
         try:
-            thread = await self.parent_msg.create_thread(name=f"Достижение - {user_name}", auto_archive_duration=1440)
+            channel = self.parent_msg.channel
+            thread = await channel.create_thread(
+                name=f"Достижение - {user_name}",
+                type=discord.ChannelType.public_thread,
+                auto_archive_duration=1440
+            )
             await thread.send(content=f"<@{CHECKER_USER_ID}> <@&{CHECKER_ROLE_ID}> Новая заявка на достижение!", embed=embed)
         except discord.HTTPException:
             return await interaction.followup.send("❌ Не удалось создать ветку.", ephemeral=True)
@@ -1341,25 +1342,18 @@ async def notify_hr_achievement(guild: discord.Guild, user: discord.User | disco
     if not ch_hr:
         return
 
-    base_msg = None
+    embed = discord.Embed(title=f"📈 Активность HR: {ach_title}", color=discord.Color.blue(),
+                          timestamp=datetime.datetime.now(datetime.timezone.utc))
+    embed.add_field(name="Сотрудник", value=user.mention, inline=True)
+    embed.add_field(name="Детали", value=truncate_text(details, 1000), inline=False)
+    embed.set_footer(text=FOOTER_TEXT)
+
     try:
-        async for msg in ch_hr.history(limit=20):
-            if msg.author == bot.user and msg.embeds:
-                base_msg = msg
-                break
-
-        if base_msg is None:
-            base_embed = discord.Embed(title="📈 Активность HR", color=discord.Color.blue())
-            base_embed.set_footer(text=FOOTER_TEXT)
-            base_msg = await ch_hr.send(embed=base_embed)
-
-        embed = discord.Embed(title=f"📈 Активность HR: {ach_title}", color=discord.Color.blue(),
-                              timestamp=datetime.datetime.now(datetime.timezone.utc))
-        embed.add_field(name="Сотрудник", value=user.mention, inline=True)
-        embed.add_field(name="Детали", value=truncate_text(details, 1000), inline=False)
-        embed.set_footer(text=FOOTER_TEXT)
-
-        thread = await base_msg.create_thread(name=f"HR Достижение - {user.display_name}", auto_archive_duration=1440)
+        thread = await ch_hr.create_thread(
+            name=f"HR Достижение - {user.display_name}",
+            type=discord.ChannelType.public_thread,
+            auto_archive_duration=1440
+        )
         await thread.send(content=f"<@{CHECKER_USER_ID}> <@&{CHECKER_ROLE_ID}> Автоматическое уведомление!", embed=embed)
     except Exception:
         traceback.print_exc()
@@ -1436,7 +1430,6 @@ class PawBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        # Обязательная регистрация View без таймаута, чтобы кнопки пережили перезапуск бота
         self.add_view(ControlPanelView())
         self.add_view(PawPanelView())
         self.add_view(ApplicationsPanelView())
@@ -1444,10 +1437,8 @@ class PawBot(commands.Bot):
         self.add_view(HRActivitySelectView())
         self.add_view(FarmAchievementView())
         
-        # Запуск луп-таски
         minute_update_task.start()
         
-        # Синхронизация Slash-команд
         await self.tree.sync()
         print("Бот готов! Slash команды синхронизированы.")
 
@@ -1458,14 +1449,17 @@ bot = PawBot()
 # =====================================================================
 @bot.listen("on_message")
 async def hr_screenshot_listener(message: discord.Message):
-    """Слушатель перехватывает скриншоты для HR отчетов."""
     if message.author.bot or not message.attachments:
         return
         
     uid = message.author.id
     if uid in hr_expected_uploads:
-        report_type, interaction, ts = hr_expected_uploads.pop(uid)
+        report_type, interaction, ts = hr_expected_uploads[uid]
         
+        if message.channel.id != interaction.channel_id:
+            return
+            
+        hr_expected_uploads.pop(uid)
         attachment = message.attachments[0]
         file_bytes = await attachment.read()
         
@@ -1485,13 +1479,17 @@ async def hr_screenshot_listener(message: discord.Message):
         )
         
         try:
-            await message.reply("📸 Скриншот принят! Нажми кнопку ниже для заполнения данных.", view=view)
+            await message.delete()
+        except discord.HTTPException:
+            pass
+            
+        try:
+            await message.channel.send(f"{message.author.mention}, 📸 Скриншот принят! Нажми кнопку ниже для заполнения данных.", view=view)
         except discord.HTTPException:
             pass
 
 @bot.listen("on_interaction")
 async def dynamic_buttons_listener(interaction: discord.Interaction):
-    """Динамический обработчик кнопок с аргументами в custom_id"""
     if interaction.type != discord.InteractionType.component or not interaction.data:
         return
 
@@ -1684,179 +1682,143 @@ async def dynamic_buttons_listener(interaction: discord.Interaction):
 
 
 # =====================================================================
-#  ФОНОВАЯ ЗАДАЧА (каждые 2 минуты)
+#  ФОНОВЫЕ ЗАДАЧИ
 # =====================================================================
-@tasks.loop(minutes=2)
+@tasks.loop(minutes=1.0)
 async def minute_update_task():
     global _last_presence_count
+    for guild in bot.guilds:
+        current_count = await count_family_members(guild)
+        if current_count != _last_presence_count:
+            try:
+                await bot.change_presence(
+                    activity=discord.Activity(
+                        type=discord.ActivityType.watching,
+                        name=f"за {current_count} участниками",
+                    )
+                )
+                _last_presence_count = current_count
+            except discord.HTTPException:
+                pass
+        await update_registry_message(guild)
 
-    try:
-        now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    rows = await db_exec(
+        "SELECT id, user_id, notify_at, duration_hours FROM scheduled_notifications", fetchall=True
+    ) or []
 
-        # Очистка устаревших кэшей скриншотов HR
-        for cache in (hr_expected_uploads, hr_pending_uploads):
-            for uid in [u for u, d in cache.items() if (now - d[2]).total_seconds() > 300]:
-                cache.pop(uid, None)
-
-        rows = await db_exec(
-            "SELECT id, user_id, duration_hours FROM scheduled_notifications WHERE notify_at <= ?",
-            (now.isoformat(),),
-            fetchall=True,
-        ) or []
-
-        for row_id, user_id, duration_hours in rows:
+    for r_id, user_id, notify_at, dur in rows:
+        n_time = parse_iso_datetime(notify_at)
+        if now >= n_time:
             user = bot.get_user(user_id)
-            if user is None:
-                try:
-                    user = await bot.fetch_user(user_id)
-                except discord.HTTPException:
-                    user = None
             if user:
                 try:
-                    await user.send(f"⚠️ До окончания вашей рекламы на Маркетплейсе (срок: {duration_hours} ч.) осталось **3 часа**!")
+                    await user.send(f"⚠️ Напоминание! Ваша реклама (на {dur} ч.) скоро заканчивается, осталось менее 3 часов!")
                 except discord.Forbidden:
                     pass
-            await db_exec("DELETE FROM scheduled_notifications WHERE id = ?", (row_id,), commit=True)
+            await db_exec("DELETE FROM scheduled_notifications WHERE id = ?", (r_id,), commit=True)
 
-        for guild in bot.guilds:
-            try:
-                count = await count_family_members(guild)
-                if count != _last_presence_count:
-                    await bot.change_presence(activity=discord.Game(name=f"Состав семьи: {count} чел. | Dev: Foxy Paw | 78666"))
-                    _last_presence_count = count
-                await update_registry_message(guild)
-            except Exception:
-                traceback.print_exc()
-
-    except Exception:
-        traceback.print_exc()
+@minute_update_task.before_loop
+async def before_minute_task():
+    await bot.wait_until_ready()
 
 
 # =====================================================================
-#  SLASH-КОМАНДЫ (Полностью дописанные)
+#  КОМАНДЫ ДЛЯ АДМИНИСТРАТОРОВ (SLASH COMMANDS)
 # =====================================================================
-def get_command_channel(interaction: discord.Interaction):
-    channel = interaction.channel
-    if channel is None and interaction.guild:
-        channel = interaction.guild.get_channel(interaction.channel_id)
-    return channel if channel is not None and hasattr(channel, "send") else None
-
-@bot.tree.command(name="force_refresh_panels", description="Принудительное обновление всех панелей")
-@app_commands.checks.has_permissions(administrator=True)
-async def force_refresh_panels(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+@bot.tree.command(name="setup_treasury", description="Установить панель казны в текущем канале (только для администрации)")
+@app_commands.default_permissions(administrator=True)
+async def cmd_setup_treasury(interaction: discord.Interaction):
     if not interaction.guild:
-        return await interaction.followup.send("❌ Только на сервере.", ephemeral=True)
+        return await interaction.response.send_message("Только на сервере.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    success = await sync_treasury_channel(interaction.guild, interaction.channel)
+    if success:
+        await interaction.followup.send("✅ Панель казны успешно установлена.", ephemeral=True)
+    else:
+        await interaction.followup.send("❌ Не удалось установить панель казны.", ephemeral=True)
 
-    ok = await sync_treasury_channel(interaction.guild)
-    await update_registry_message(interaction.guild)
-
-    try:
-        count = await count_family_members(interaction.guild)
-        await bot.change_presence(activity=discord.Game(name=f"Состав семьи: {count} чел. | Dev: Foxy Paw | 78666"))
-    except Exception:
-        traceback.print_exc()
-
-    await interaction.followup.send(
-        "🔄 Панели обновлены!" if ok else "🔄 Обновлено, но панель казны не найдена — используй /setup_treasury.",
-        ephemeral=True,
-    )
-
-@bot.tree.command(name="setup_treasury", description="Развернуть панель Казны")
-@app_commands.checks.has_permissions(administrator=True)
-async def setup_treasury(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+@bot.tree.command(name="setup_registry", description="Установить панель реестра в текущем канале (только для администрации)")
+@app_commands.default_permissions(administrator=True)
+async def cmd_setup_registry(interaction: discord.Interaction):
     if not interaction.guild:
-        return await interaction.followup.send("❌ Только на сервере.", ephemeral=True)
-
-    channel = get_command_channel(interaction)
-    if not channel:
-        return await interaction.followup.send("❌ Используйте команду в текстовом канале.", ephemeral=True)
-
+        return await interaction.response.send_message("Только на сервере.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    embed = await build_paw_embed(interaction.guild)
     try:
-        msg = await channel.send(embed=await build_treasury_embed(interaction.guild), view=ControlPanelView())
-    except discord.HTTPException as e:
-        traceback.print_exc()
-        return await interaction.followup.send(
-            f"❌ Не удалось создать панель. Проверьте права бота (View/Send/Embed/Attach).\n`{e}`", ephemeral=True)
-
-    await set_config("treasury_channel_id", str(channel.id))
-    await set_config("treasury_message_id", str(msg.id))
-    await interaction.followup.send(f"✅ Панель Казны создана: {msg.jump_url}", ephemeral=True)
-
-@bot.tree.command(name="setup_family_registry", description="Развернуть реестр состава Семьи Paw")
-@app_commands.checks.has_permissions(administrator=True)
-async def setup_family_registry(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    if not interaction.guild:
-        return await interaction.followup.send("❌ Только на сервере.", ephemeral=True)
-
-    channel = get_command_channel(interaction)
-    if not channel:
-        return await interaction.followup.send("❌ Используйте команду в текстовом канале.", ephemeral=True)
-
-    try:
-        msg = await channel.send(embed=await build_paw_embed(interaction.guild), view=PawPanelView())
-        await set_config("registry_channel_id", str(channel.id))
+        msg = await interaction.channel.send(embed=embed, view=PawPanelView())
+        await set_config("registry_channel_id", str(interaction.channel.id))
         await set_config("registry_message_id", str(msg.id))
-        await interaction.followup.send(f"✅ Реестр установлен: {msg.jump_url}", ephemeral=True)
-    except discord.HTTPException as e:
-        traceback.print_exc()
-        await interaction.followup.send(f"❌ Не удалось создать реестр.\n`{e}`", ephemeral=True)
-
-@bot.tree.command(name="setup_applications", description="Развернуть панель заявок (Семья и Отделы)")
-@app_commands.checks.has_permissions(administrator=True)
-async def setup_applications(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    channel = get_command_channel(interaction)
-    if not channel:
-        return await interaction.followup.send("❌ Используйте команду в текстовом канале.", ephemeral=True)
-
-    embed_fam = discord.Embed(title="🐾 Заявки в Семью Paw", description="Нажмите кнопку ниже, чтобы подать заявку в нашу семью.", color=discord.Color.purple())
-    embed_fam.set_footer(text=FOOTER_TEXT)
-    
-    embed_dept = discord.Embed(title="🏢 Заявки в Отделы", description="Выберите отдел, в который хотите вступить.", color=discord.Color.blue())
-    embed_dept.set_footer(text=FOOTER_TEXT)
-
-    try:
-        await channel.send(embed=embed_fam, view=ApplicationsPanelView())
-        await channel.send(embed=embed_dept, view=DeptSelectionView())
-        await interaction.followup.send("✅ Панели заявок установлены.", ephemeral=True)
+        await interaction.followup.send("✅ Панель реестра установлена.", ephemeral=True)
     except discord.HTTPException:
-        await interaction.followup.send("❌ Ошибка отправки панелей.", ephemeral=True)
+        await interaction.followup.send("❌ Ошибка при отправке сообщения.", ephemeral=True)
 
-@bot.tree.command(name="setup_hr", description="Развернуть панель отчетов HR")
-@app_commands.checks.has_permissions(administrator=True)
-async def setup_hr(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    channel = get_command_channel(interaction)
-    if not channel:
-        return await interaction.followup.send("❌ Ошибка канала.", ephemeral=True)
-        
-    embed = discord.Embed(title="👥 Панель Отчетности HR", description="Выберите тип отчета ниже.", color=discord.Color.green())
+@bot.tree.command(name="setup_applications", description="Установить панель подачи заявок (только для администрации)")
+@app_commands.default_permissions(administrator=True)
+async def cmd_setup_applications(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Только на сервере.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    embed = discord.Embed(
+        title="📝 ПОДАЧА ЗАЯВКИ В СЕМЬЮ PAW",
+        description="Нажмите кнопку ниже, чтобы заполнить форму вступления.",
+        color=discord.Color.purple(),
+    )
     embed.set_footer(text=FOOTER_TEXT)
     try:
-        await channel.send(embed=embed, view=HRActivitySelectView())
-        await interaction.followup.send("✅ Панель HR установлена.", ephemeral=True)
+        await interaction.channel.send(embed=embed, view=ApplicationsPanelView())
+        await interaction.followup.send("✅ Панель заявок установлена.", ephemeral=True)
     except discord.HTTPException:
-        await interaction.followup.send("❌ Ошибка отправки панели.", ephemeral=True)
+        await interaction.followup.send("❌ Ошибка при отправке сообщения.", ephemeral=True)
 
-@bot.tree.command(name="setup_achievements", description="Опубликовать панели достижений")
-@app_commands.checks.has_permissions(administrator=True)
-async def setup_achievements(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True, thinking=True)
+@bot.tree.command(name="setup_departments", description="Установить панель вступления в отделы (только для администрации)")
+@app_commands.default_permissions(administrator=True)
+async def cmd_setup_departments(interaction: discord.Interaction):
     if not interaction.guild:
-        return await interaction.followup.send("❌ Только на сервере.", ephemeral=True)
-        
+        return await interaction.response.send_message("Только на сервере.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    embed = discord.Embed(
+        title="🏢 ВЫБОР ОТДЕЛА",
+        description="Выберите отдел, к которому вы хотите присоединиться, и заполните заявку.",
+        color=discord.Color.green(),
+    )
+    embed.set_footer(text=FOOTER_TEXT)
+    try:
+        await interaction.channel.send(embed=embed, view=DeptSelectionView())
+        await interaction.followup.send("✅ Панель выбора отделов установлена.", ephemeral=True)
+    except discord.HTTPException:
+        await interaction.followup.send("❌ Ошибка при отправке сообщения.", ephemeral=True)
+
+@bot.tree.command(name="setup_hr_activity", description="Установить панель отчетов HR (только для администрации)")
+@app_commands.default_permissions(administrator=True)
+async def cmd_setup_hr_activity(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Только на сервере.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    embed = discord.Embed(
+        title="📈 ОТЧЕТНОСТЬ HR ОТДЕЛА",
+        description="Выберите тип активности для создания отчета.",
+        color=discord.Color.blue(),
+    )
+    embed.set_footer(text=FOOTER_TEXT)
+    try:
+        await interaction.channel.send(embed=embed, view=HRActivitySelectView())
+        await interaction.followup.send("✅ Панель HR активности установлена.", ephemeral=True)
+    except discord.HTTPException:
+        await interaction.followup.send("❌ Ошибка при отправке сообщения.", ephemeral=True)
+
+@bot.tree.command(name="setup_achievements", description="Опубликовать список достижений в каналы (только для администрации)")
+@app_commands.default_permissions(administrator=True)
+async def cmd_setup_achievements(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Только на сервере.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     await publish_achievements(interaction.guild)
-    await interaction.followup.send("✅ Достижения опубликованы в соответствующих каналах.", ephemeral=True)
+    await interaction.followup.send("✅ Достижения разосланы по каналам.", ephemeral=True)
 
 
-# =====================================================================
-#  ТОЧКА ВХОДА
-# =====================================================================
 if __name__ == "__main__":
     if not TOKEN:
-        print("❌ Токен бота не найден! Проверьте файл .env")
+        print("ОШИБКА: DISCORD_TOKEN не найден в .env файле!")
     else:
         bot.run(TOKEN)
